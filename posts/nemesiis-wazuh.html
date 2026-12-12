@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Detecting NemesIIS exploitation on IIS with Wazuh · SAMspl0it</title>
+<meta name="description" content="Seventeen Wazuh rules for CVE-2026-142748 across IIS logs, Sysmon and correlation, tested in a reproducible AWS lab.">
+<link rel="canonical" href="https://samsploit1.github.io/posts/nemesiis-wazuh.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="../">SAM<span class="dot">spl0it</span></a>
+    <nav><a href="../#posts">Posts</a><a href="../#projects">Projects</a></nav>
+    <span class="spacer"></span>
+    <a class="ghbtn" href="https://github.com/SAMsploit1">GitHub ↗</a>
+  </div>
+</header>
+
+<main>
+  <div class="kicker">Detection Engineering · IIS · Wazuh 4.14</div>
+  <h1>Detecting NemesIIS exploitation on IIS with Wazuh</h1>
+  <p class="dek">Seventeen Wazuh rules for CVE-2026-142748 across IIS logs, Sysmon and correlation, tested in a reproducible AWS lab.</p>
+
+  <div class="byline">
+    <div class="avatar">S</div>
+    <div>
+      <div class="who">SAMspl0it</div>
+      <div class="meta"><time datetime="2026-12-12">2026-12-12</time> · 10 min read</div>
+    </div>
+  </div>
+
+  <p>NemesIIS, CVE-2026-142748, is a pre-authentication remote code execution flaw in ASP.NET on .NET Framework under IIS. Microsoft fixed it on December 8, 2026. CISA added it to the Known Exploited Vulnerabilities catalog the next day, and mass exploitation started the same week. Patching closes the hole. It does not tell you whether someone came through it before you patched. I built a Wazuh ruleset to answer that, and an AWS lab that anyone can rebuild to watch each rule fire. <a href="https://www.slcyber.io/research/nemesiis">Searchlight Cyber research</a> · <a href="https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet">Huntress</a> · <a href="https://arcticwolf.com/resources/blog/nemesiis-cve-2026-142748-unauthenticated-remote-code-execution-in-asp-net-on-net-framework-exploited/">Arctic Wolf</a></p>
+
+  <h2>What an intrusion leaves behind</h2>
+
+  <p>The exploit chains legacy path handling with cookieless session URLs to get attacker code into ASP.NET page compilation. Published intrusions then follow a recognisable pattern. The request path reaches <code>aspnet_webadmin</code> under WinSxS, or carries fragments of .NET code. The IIS worker process, <code>w3wp.exe</code>, starts <code>cmd.exe</code> or <code>whoami.exe</code>. Command output is redirected to <code>C:\Windows\Temp\o_xxxxxx.txt</code> and read back over HTTP. Attackers search for the ASP.NET <code>machineKey</code>, drop web shells with keyed names, and download tools with a PowerShell cradle.</p>
+
+  <p>That gives a defender three places to look, and the ruleset watches all three:</p>
+
+  <ul>
+    <li><strong>Request:</strong> the IIS W3C access log. Five rules match the published exploit and scanner shapes.</li>
+    <li><strong>Process:</strong> Sysmon Event 1. Six rules cover <code>w3wp.exe</code> starting shells, recon tools and download cradles, machineKey searches, and the command markers seen in the wild.</li>
+    <li><strong>File:</strong> Sysmon Event 11. Three rules cover web shell names, scripts written to web folders, and the command-output files.</li>
+  </ul>
+
+  <p>Three correlation rules tie the layers together. An exploit request followed by a read-back from the same source raises rule 114277 at level 14. An exploit request and a <code>w3wp.exe</code> child process within five minutes raise level 15, in either arrival order. Every rule uses Wazuh's stock decoders, so there is no decoder to install.</p>
+
+  <h2>Three lessons the lab taught me</h2>
+
+  <p>The rules passed <code>wazuh-logtest</code> early. The live lab still found three problems that logtest alone would have hidden. Each one is worth knowing before you write your own Windows rules.</p>
+
+  <h3>1. A silent stock rule can claim your event</h3>
+
+  <p>IIS events decode under parent rule 31100. Stock rule 31108 is a level-0 child that claims every successful request whose URL has no query string. An exploit request answered with HTTP 200 matched 31108 first, so my rules written under 31100 never saw it. The fix is the pattern Wazuh's own rules use: list both parents.</p>
+
+  <pre><code class="language-xml">&lt;rule id=&quot;114271&quot; level=&quot;12&quot;&gt;
+  &lt;if_sid&gt;31100, 31108&lt;/if_sid&gt;
+  &lt;url type=&quot;pcre2&quot;&gt;(?i)WinSxS/[^ ]*aspnet_webadmin&lt;/url&gt;
+  &lt;description&gt;NemesIIS exploit request: web path reaches WinSxS aspnet_webadmin from $(srcip)&lt;/description&gt;
+  &lt;mitre&gt;&lt;id&gt;T1190&lt;/id&gt;&lt;/mitre&gt;
+  &lt;group&gt;nemesiis_exploit_request,attack,&lt;/group&gt;
+&lt;/rule&gt;</code></pre>
+
+  <p><code>wazuh-logtest -v</code> shows which rules were tried and which one won. Use it whenever a rule that looks right stays quiet.</p>
+
+  <h3>2. Live Sysmon paths have doubled backslashes</h3>
+
+  <p>Rule 114292 matched every logtest fixture and never fired live. The Windows EventChannel decoder keeps the JSON escaping, so a live path field reads <code>C:\\Windows\\Temp</code> with two backslashes per separator. A rule has to match two literal backslashes, which is four in the PCRE2 pattern. The test fixtures now double their backslashes too, so they describe events that actually occur.</p>
+
+  <pre><code class="language-xml">&lt;rule id=&quot;114281&quot; level=&quot;15&quot;&gt;
+  &lt;if_sid&gt;61603&lt;/if_sid&gt;
+  &lt;field name=&quot;win.eventdata.commandLine&quot; type=&quot;pcre2&quot;&gt;(?i)(?:NEMESIIS-(?:RCE|CMD-BEGIN|CMD-END)|__NEM_|\\\\Windows\\\\TEMP\\\\o_[a-z0-9]{6}\.txt)&lt;/field&gt;
+  &lt;description&gt;NemesIIS post-exploitation command markers in $(win.eventdata.image)&lt;/description&gt;
+  &lt;mitre&gt;&lt;id&gt;T1505.003&lt;/id&gt;&lt;id&gt;T1059.003&lt;/id&gt;&lt;/mitre&gt;
+  &lt;group&gt;nemesiis_host,attack,&lt;/group&gt;
+&lt;/rule&gt;</code></pre>
+
+  <p>The lab shows both forms in one alert. The decoded fields that rules match carry two backslashes per separator, while the raw Sysmon message underneath has one.</p>
+
+  <figure>
+    <a href="../assets/nemesiis/sysmon-114291-fields.png"><img src="../assets/nemesiis/sysmon-114291-fields.png" alt="Wazuh document details for rule 114291: image c:\\windows\\system32\\inetsrv\\w3wp.exe and targetFilename C:\\inetpub\\wwwroot\\aspnet_client\\_vti_1ab2c3.aspx, written by IIS APPPOOL\\DefaultAppPool, Sysmon event 11." loading="lazy"></a>
+    <figcaption>Figure 1. Rule 114291 in the lab: <code>w3wp.exe</code>, running as the application pool identity, created a file with a published web shell name. The decoded <code>image</code> and <code>targetFilename</code> fields have doubled backslashes.</figcaption>
+  </figure>
+
+  <figure>
+    <a href="../assets/nemesiis/sysmon-114291-message.png"><img src="../assets/nemesiis/sysmon-114291-message.png" alt="The same alert's data.win.system.message field, showing the paths with single backslashes, and decoder.name windows_eventchannel." loading="lazy"></a>
+    <figcaption>Figure 2. The same alert further down. The raw Sysmon message shows single backslashes, and the decoder is <code>windows_eventchannel</code>. Write rules against the decoded fields, not the message.</figcaption>
+  </figure>
+
+  <h3>3. Correlation depends on arrival order, load order and scope</h3>
+
+  <p>The Wazuh agent streams EventChannel events immediately but polls log files, and IIS buffers its log for up to a minute. The process event usually reaches the manager before the request that caused it. A rule that only looks back from the process to the request misses the common case, so the ruleset has one rule for each order: 114295 when the request arrives first and 114296 when the process arrives first.</p>
+
+  <p>Three more details from the Wazuh source matter here. An <code>if_matched_group</code> rule only looks back on rules loaded before it, so the correlation block sits at the end of the file. The look-back only joins events from the same agent unless the rule sets <code>&lt;global_frequency/&gt;</code>, so collect the IIS log and Sysmon with the same server's agent. Finally, Wazuh does not reuse an event that already raised a correlation of equal or higher level. If 114296 fired on an exploit request, a later read-back stays at level 8 instead of escalating to 114277, because the incident already has a level-15 alert. The test suite has a case that checks this.</p>
+
+  <pre><code class="language-xml">&lt;rule id=&quot;114295&quot; level=&quot;15&quot; timeframe=&quot;300&quot;&gt;
+  &lt;if_sid&gt;114280, 114284, 114286&lt;/if_sid&gt;
+  &lt;if_matched_group&gt;nemesiis_exploit_request&lt;/if_matched_group&gt;
+  &lt;description&gt;NemesIIS exploitation: exploit request seen, then w3wp.exe started $(win.eventdata.image)&lt;/description&gt;
+  &lt;mitre&gt;&lt;id&gt;T1190&lt;/id&gt;&lt;id&gt;T1505.003&lt;/id&gt;&lt;/mitre&gt;
+  &lt;group&gt;nemesiis_correlation,attack,&lt;/group&gt;
+&lt;/rule&gt;</code></pre>
+
+  <h2>Set it up step by step</h2>
+
+  <p>You need a Wazuh 4.x manager, Windows IIS servers with the Wazuh agent, and Sysmon on those servers. Start on a test manager.</p>
+
+  <h3>1. Install the rules on the manager</h3>
+
+  <p>The ruleset uses IDs 114270 to 114299. Check that they are free, then install and validate.</p>
+
+  <pre><code class="language-sh">git clone https://github.com/SAMsploit1/nemesiis-wazuh.git
+cd nemesiis-wazuh
+sudo grep -RE &#x27;id=&quot;1142[7-9][0-9]&quot;&#x27; /var/ossec/etc/rules/
+sudo install -m 0640 -o wazuh -g wazuh ruleset/rules/nemesiis_rules.xml /var/ossec/etc/rules/
+sudo /var/ossec/bin/wazuh-analysisd -t
+sudo systemctl restart wazuh-manager</code></pre>
+
+  <h3>2. Collect the right logs on each IIS server</h3>
+
+  <p>Merge the <code>FileCreate</code> includes from <code>lab/windows/sysmon-nemesiis.xml</code> into your Sysmon configuration. Then add these sources to the agent's <code>ossec.conf</code>, adjusting <code>W3SVC1</code> to your site ID, and restart the agent. The Defender channel is not optional, as the lab results below show.</p>
+
+  <pre><code class="language-xml">&lt;localfile&gt;
+  &lt;location&gt;Microsoft-Windows-Sysmon/Operational&lt;/location&gt;
+  &lt;log_format&gt;eventchannel&lt;/log_format&gt;
+&lt;/localfile&gt;
+&lt;localfile&gt;
+  &lt;location&gt;Microsoft-Windows-Windows Defender/Operational&lt;/location&gt;
+  &lt;log_format&gt;eventchannel&lt;/log_format&gt;
+&lt;/localfile&gt;
+&lt;localfile&gt;
+  &lt;location&gt;C:\inetpub\logs\LogFiles\W3SVC1\u_ex*.log&lt;/location&gt;
+  &lt;log_format&gt;iis&lt;/log_format&gt;
+&lt;/localfile&gt;</code></pre>
+
+  <h3>3. Run the test suite</h3>
+
+  <p>The suite has 32 synthetic cases: 23 that must end on an exact rule and level, and 9 negative controls that must stay quiet. A negative control only passes if a stock base rule still matched, so a decoding failure cannot pass as silence. If you have Docker, you do not need a manager at all:</p>
+
+  <pre><code class="language-sh">tests/docker-replay.sh                               # disposable wazuh-manager:4.14.11
+sudo python3 tests/replay.py --eventchannel-testmode # or on a test manager</code></pre>
+
+  <p><code>wazuh-logtest</code> cannot decode raw EventChannel events. Test mode does what Wazuh's own ruleset tests do: it points base rule 60000 at the JSON decoder for the run and restores the file afterwards. Use it on a test manager only.</p>
+
+  <h3>4. Watch it fire live in the AWS lab</h3>
+
+  <p>The repository includes a CloudFormation lab: a Wazuh 4.14.11 manager on Ubuntu 24.04 and a Windows Server 2022 IIS endpoint with Sysmon and the Wazuh agent. Everything runs through AWS Systems Manager, so there are no SSH or RDP ports to open, and the dashboard only accepts your IP address. It needs the AWS CLI and four free vCPUs, and costs about $0.30 an hour while it runs.</p>
+
+  <pre><code class="language-sh">lab/aws/lab.sh up &quot;$(curl -s https://checkip.amazonaws.com)/32&quot;
+lab/aws/lab.sh wait       # manager installed and endpoint ready
+lab/aws/lab.sh password   # dashboard URL and admin password
+lab/aws/lab.sh rules      # install the ruleset on the manager
+lab/aws/lab.sh replay     # 32-case test suite on the manager
+lab/aws/lab.sh endpoint   # Sysmon config, agent log sources, emulator page
+lab/aws/lab.sh emulate    # generate the telemetry
+lab/aws/lab.sh alerts     # what the manager raised
+lab/aws/lab.sh down       # delete everything</code></pre>
+
+  <p>The lab does not contain an exploit. NemesIIS is being exploited at scale, and a working exploit adds nothing to the defensive side. Instead, a small ASP.NET page makes <code>w3wp.exe</code> do what published intrusions did: start <code>whoami.exe</code>, run <code>cmd.exe</code> with an <code>o_lab001.txt</code> redirect, search for the machineKey, try a PowerShell download from <code>localhost</code>, and write an inert file with a published web shell name. The page accepts no command input and answers local requests only. The exploit-shaped request lines come from a replay file, so no exploit traffic is ever sent.</p>
+
+  <p>In the dashboard, open <strong>Threat Hunting</strong> and filter on <code>rule.groups: nemesiis</code>.</p>
+
+  <figure>
+    <a href="../assets/nemesiis/alerts-overview.webp"><img src="../assets/nemesiis/alerts-overview.webp" alt="Wazuh Threat Hunting events for agent iis-lab01 filtered to level 12 and above: nine alerts including rules 114290, 114271, 114272, 114277, 114295, 114281, 114291 and stock Defender rule 62123." loading="lazy"></a>
+    <figcaption>Figure 3. One clean lab run in the Wazuh dashboard, filtered to level 12 and above. Within about 16 seconds the endpoint raised request alerts (114271, 114272), the read-back correlation (114277), two request-to-process correlations (114295), the command-marker rule (114281), file rules (114290, 114291) and the stock Defender rule 62123.</figcaption>
+  </figure>
+
+  <h2>When Defender gets there first</h2>
+
+  <p>The PowerShell download step never reached Sysmon. Microsoft Defender detected it as <code>Trojan:Win32/HijackIISServer.A</code> and blocked it at process creation, so rule 114286 had nothing to match. Because the agent collects the Defender channel, Wazuh's stock rule 62123 reported the block at level 12 instead. I left Defender on: a lab that disables endpoint protection to make every custom rule fire teaches the wrong lesson. Layered telemetry covers the step your own rule cannot see.</p>
+
+  <figure>
+    <a href="../assets/nemesiis/defender-62123.webp"><img src="../assets/nemesiis/defender-62123.webp" alt="Wazuh Threat Hunting events filtered on rule.id 62123: one level-12 Windows Defender alert from agent iis-lab01." loading="lazy"></a>
+    <figcaption>Figure 4. Stock rule 62123 at level 12 on the lab endpoint, raised when Defender blocked the download step. The alert's threat name field reads <code>Trojan:Win32/HijackIISServer.A</code>.</figcaption>
+  </figure>
+
+  <h2>When an alert fires</h2>
+
+  <p>Patch first if you have not: install the December 8 .NET Framework update and restart IIS. Treat 114281, 114291, 114295, 114296 and 114277 as a confirmed compromise and isolate the host. If 114284 or any host-layer rule fired, rotate the machineKey on every affected application, including auto-generated keys, because a stolen key still works after patching. Then look for persistence: new <code>.aspx</code> files, scheduled tasks, services and startup scripts.</p>
+
+  <p>Some rules need tuning in real environments. Line-of-business apps sometimes start <code>cmd.exe</code> from <code>w3wp.exe</code> on purpose; exclude them by command line in a level-0 child rule. VB.NET sites compile with <code>vbc.exe</code> after every deployment, so disable 114282 for those servers. Administrators read machineKeys too, which is why 114285 stays a level-10 hunting signal.</p>
+
+  <p>The request-layer rules match published indicator shapes, and a changed exploit can avoid them. Requests that <code>http.sys</code> rejects go to the HTTPERR log, which these rules do not read. The memory-only payload that steals the machineKey starts no process, so only the request layer and later activity show it. That is why the process and file layers matter: they do not depend on what the request looked like.</p>
+
+  <h2>What the lab verified</h2>
+
+  <p>On Wazuh 4.14.11, the test suite passed all 32 cases on the AWS manager and in a disposable Docker container. I then rebuilt the lab three times from a fresh copy of the repository, using only the documented commands. The first two rebuilds found setup problems that are now fixed: emulation could start before the agent was reading logs, and a new agent had never been started. The third ran clean with no manual steps and fired 11 NemesIIS rules from real endpoint events, including both correlation types. Across all runs, 15 of the 17 rules fired live. The other two, a VB.NET compile and a machineKey search from an admin shell, are covered by the test suite. Normal page requests and the C# compile of the emulator page raised no NemesIIS alert.</p>
+
+  <p><a href="https://github.com/SAMsploit1/nemesiis-wazuh/blob/main/tests/results-wazuh-4.14.11.txt">Recorded results</a> · <a href="https://github.com/SAMsploit1/nemesiis-wazuh/blob/main/docs/LAB.md">Hands-on lab guide with exercises</a> · <a href="https://github.com/SAMsploit1/nemesiis-wazuh/blob/main/ruleset/rules/nemesiis_rules.xml">Full rule file</a></p>
+
+  <div class="cta">
+    <a class="ghbtn" href="https://github.com/SAMsploit1/nemesiis-wazuh">NemesIIS Wazuh project on GitHub ↗</a>
+  </div>
+</main>
+
+<footer>
+  <p>Written by <strong>SAMspl0it</strong> · <a href="../">more posts</a>.
+  Wazuh and the Wazuh logo are trademarks of Wazuh Inc.; this is an independent community project.</p>
+  <p class="ambassador-links"><a href="https://wazuh.com/?utm_source=ambassadors&amp;utm_medium=referral&amp;utm_campaign=ambassadors+program">Wazuh homepage</a> · <a href="https://wazuh.com/ambassadors-program/?utm_source=ambassadors&amp;utm_medium=referral&amp;utm_campaign=ambassadors+program">Wazuh Ambassadors program</a></p>
+</footer>
+</body>
+</html>
